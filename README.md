@@ -1,6 +1,8 @@
 # VXLAN-EVPN Data Center Network (Cisco NX-OS / CML)
 
-A fully functional Cisco Modeling Labs (CML) lab implementing a **2-Spine / 3-Leaf Clos fabric** using VXLAN with an MP-BGP EVPN control plane. Built on Nexus 9000v (NX-OS 10.4(2)), this lab demonstrates production-grade data center fabric design with a **vPC dual-homed server**, L2 and L3 overlay services, and Symmetric IRB routing — all within a single tenant.
+A Cisco Modeling Labs (CML) lab of a **2-spine / 3-leaf Clos fabric** running VXLAN with an MP-BGP EVPN control plane, built on Nexus 9000v (NX-OS 10.4(2)).
+
+It covers a multicast underlay, a vPC leaf pair with an anycast VTEP, a dual-homed Linux host, L2 VNIs, and symmetric IRB routing in a single tenant VRF. The lab has been validated end to end, layer by layer.
 
 ---
 
@@ -14,223 +16,212 @@ A fully functional Cisco Modeling Labs (CML) lab implementing a **2-Spine / 3-Le
 
 ![CML Lab Topology](Topology_CML.png)
 
-**Fabric nodes:** S1, S2 (Spine) — L1, L2 (vPC Leaf Pair), L3 (Standalone Leaf)  
-**Hosts:** H0 – H4 (5 endpoints; H1 is dual-homed via vPC)
+| Role | Nodes |
+|------|-------|
+| Spines / BGP route reflectors | S1, S2 |
+| vPC leaf pair (anycast VTEP) | L1, L2 |
+| Standalone leaf | L3 |
+| Hosts (Alpine Linux) | H0 – H4 (H1 is dual-homed to L1 + L2) |
 
 ---
 
-## Node Addressing
+## Addressing
 
-| Node | Role              | Loopback0 (Router-ID / VTEP Primary) | Loopback0 Secondary (vPC VIP / VTEP Anycast) | Loopback1 (Anycast-RP)     |
-|------|-------------------|---------------------------------------|----------------------------------------------|----------------------------|
-| S1   | Spine / RR        | `10.0.0.11/32`                        | —                                            | `10.100.100.100/32`        |
-| S2   | Spine / RR        | `10.0.0.12/32`                        | —                                            | `10.100.100.100/32`        |
-| L1   | vPC Primary Leaf  | `10.0.0.1/32`                         | `10.1.1.100/32`                              | —                          |
-| L2   | vPC Secondary Leaf| `10.0.0.2/32`                         | `10.1.1.100/32`                              | —                          |
-| L3   | Standalone Leaf   | `10.0.0.3/32`                         | —                                            | —                          |
+### Loopbacks
 
-> L1 and L2 share the secondary loopback address `10.1.1.100/32` as the vPC Virtual IP (VIP), advertised as the anycast VTEP address for dual-homed traffic.
+| Node | Role | Loopback0 (router-id / PIP) | Loopback0 secondary (anycast VTEP) | Loopback1 (anycast RP) |
+|------|------|------|------|------|
+| S1 | Spine / RR | `10.0.0.11/32` | — | `10.100.100.100/32` |
+| S2 | Spine / RR | `10.0.0.12/32` | — | `10.100.100.100/32` |
+| L1 | vPC leaf | `10.0.0.1/32` | `10.1.1.100/32` | — |
+| L2 | vPC leaf | `10.0.0.2/32` | `10.1.1.100/32` | — |
+| L3 | Standalone leaf | `10.0.0.3/32` | — | — |
 
-### Underlay P2P Links (OSPF)
+L1 and L2 both carry `10.1.1.100` as a secondary address on Loopback0. Remote VTEPs see the pair as one VTEP at that address. Each leaf's primary address is its own physical IP (PIP), used with `advertise-pip`.
 
-| Link          | Subnet             | S1 Address      | Leaf Address   |
-|---------------|--------------------|-----------------|----------------|
-| S1 ↔ L1 (E1/1)| `10.1.11.0/24`    | `10.1.11.11`    | `10.1.11.1`    |
-| S1 ↔ L2 (E1/2)| `10.2.11.0/24`    | `10.2.11.11`    | `10.2.11.2`    |
-| S1 ↔ L3 (E1/3)| `10.3.11.0/24`    | `10.3.11.11`    | `10.3.11.3`    |
-| S2 ↔ L1 (E1/1)| `10.1.12.0/24`    | `10.1.12.12`    | `10.1.12.1`    |
-| S2 ↔ L2 (E1/2)| `10.2.12.0/24`    | `10.2.12.12`    | `10.2.12.2`    |
-| S2 ↔ L3 (E1/2)| `10.3.12.0/24`    | `10.3.12.12`    | `10.3.12.3`    |
+### Underlay point-to-point links (OSPF area 0, MTU 9216)
+
+| Link | Subnet | Spine side | Leaf side |
+|------|--------|-----------|-----------|
+| S1 E1/1 ↔ L1 E1/1 | `10.1.11.0/24` | `.11` | `.1` |
+| S1 E1/2 ↔ L2 E1/1 | `10.2.11.0/24` | `.11` | `.2` |
+| S1 E1/3 ↔ L3 E1/1 | `10.3.11.0/24` | `.11` | `.3` |
+| S2 E1/1 ↔ L1 E1/2 | `10.1.12.0/24` | `.12` | `.1` |
+| S2 E1/2 ↔ L2 E1/2 | `10.2.12.0/24` | `.12` | `.2` |
+| S2 E1/3 ↔ L3 E1/2 | `10.3.12.0/24` | `.12` | `.3` |
+
+### vPC links
+
+| Link | Purpose |
+|------|---------|
+| L1 E1/3 ↔ L2 E1/3 | Peer-keepalive, routed in VRF `VPC` (`10.255.255.1/30` ↔ `.2`) |
+| L1 E1/4–5 ↔ L2 E1/4–5 | Peer-link, Po100 (LACP active, trunk) |
 
 ---
+
+## Underlay
+
+- **OSPF** process `UNDERLAY`, area 0, point-to-point network type on all fabric links; loopbacks advertised
+- **MTU 9216** on all fabric links to absorb the 50-byte VXLAN overhead
+- **PIM sparse mode** on all fabric links and loopbacks
+- **Anycast RP** `10.100.100.100` on Loopback1 of both spines, with `ip pim anycast-rp` listing both spine Loopback0 addresses
+
+## Overlay Control Plane
+
+- **iBGP AS 65000**, address family L2VPN EVPN, peering between loopbacks
+- **S1 and S2 are route reflectors**; L1, L2 and L3 are clients of both
+- `send-community extended` on every EVPN session (route targets and the router MAC travel as extended communities)
+- `retain route-target all` on the spines, so they keep EVPN routes even though they have no VRFs or VNIs of their own
+- Spines are control plane only. They have no NVE interface and do no VXLAN encap/decap.
+
+## Overlay Services
+
+| Resource | Detail | Present on |
+|----------|--------|-----------|
+| VRF `TENANT-A` | L3 VNI 50000, `rd auto`, `route-target both auto evpn` | L1, L2, L3 |
+| VLAN 10 | L2 VNI 100010, BUM group `239.0.0.10` | L1, L2 |
+| VLAN 20 | L2 VNI 100020, BUM group `239.0.0.20` | L1, L2, L3 |
+| VLAN 999 `L3-TRANSIT` | Transit VLAN for L3 VNI 50000 (`ip forward`, no IP address) | L1, L2, L3 |
+| VLAN 1234 `VPC-Peerlink` | Declared as NVE infra VLAN (`system nve infra-vlans 1234`) | L1, L2 |
+| Anycast gateway MAC | `0000.2222.3333` | all leaves |
+| SVI 10 | `192.168.10.1/24`, anycast gateway | L1, L2 |
+| SVI 20 | `192.168.20.1/24`, anycast gateway | L1, L2, L3 |
+
+Host subnets are pushed into EVPN as type-5 routes with `redistribute direct route-map OVERLAY_SUBNETS`. The route map matches tag 50000, which is set on the SVI addresses, so only tenant subnets are advertised.
 
 ## vPC Domain (L1 ↔ L2)
 
-L1 and L2 form **vPC Domain 1**, providing active-active dual-homing for H1.
-
-| Parameter              | L1                        | L2                        |
-|------------------------|---------------------------|---------------------------|
-| vPC Domain ID          | 1                         | 1                         |
-| `peer-keepalive` source| `10.255.255.1` (E1/3)     | `10.255.255.2` (E1/3)     |
-| `peer-keepalive` dest  | `10.255.255.2`            | `10.255.255.1`            |
-| Keepalive VRF          | `VPC`                     | `VPC`                     |
-| Peer-Link              | Po100 (E1/4 + E1/5, LACP trunk) | Po100 (E1/4 + E1/5, LACP trunk) |
-| Peer-Link VLAN         | VLAN 1234 (`VPC-Peerlink`, infra-vlan) | VLAN 1234 (`VPC-Peerlink`, infra-vlan) |
-| vPC member Po10        | E1/7 → H1 (VLAN 10 access)| E1/9 → H1 (VLAN 10 access)|
-| `peer-switch`          | ✅                        | ✅                        |
-| `peer-gateway`         | ✅                        | ✅                        |
-| `ip arp synchronize`   | ✅                        | ✅                        |
-| `ipv6 nd synchronize`  | ✅                        | ✅                        |
-
-> `system nve infra-vlans 1234` is configured on both L1 and L2 to exclude VLAN 1234 from VXLAN encapsulation — it is a local vPC infrastructure VLAN only.
+| Parameter | Value |
+|-----------|-------|
+| Domain | 1 |
+| Peer-keepalive | E1/3 in VRF `VPC`, `10.255.255.1` ↔ `10.255.255.2` |
+| Peer-link | Po100 (E1/4 + E1/5, LACP) |
+| vPC member | Po10: L1 E1/7 + L2 E1/9 → H1, access VLAN 10, static (`channel-group 10`, mode on) |
+| Options | `peer-switch`, `peer-gateway`, `ip arp synchronize`, `ipv6 nd synchronize` |
+| NVE | Shared anycast VTEP `10.1.1.100`, `advertise virtual-rmac` |
+| BGP | `advertise-pip` under `address-family l2vpn evpn` |
 
 ---
 
-## Implemented Features
+## Hosts
 
-### Underlay
+| Host | IP | Gateway | Connected to | VLAN | Notes |
+|------|----|---------|--------------|------|-------|
+| H0 | `192.168.10.10/24` | `192.168.10.1` | L1 E1/6 | 10 | Orphan port on L1 |
+| H1 | `192.168.10.11/24` | `192.168.10.1` | L1 E1/7 + L2 E1/9 (Po10) | 10 | Dual-homed, vPC 10 |
+| H2 | `192.168.10.12/24` | `192.168.10.1` | L2 E1/6 | 10 | Orphan port on L2 |
+| H3 | `192.168.20.13/24` | `192.168.20.1` | L2 E1/7 | 20 | Orphan port on L2 |
+| H4 | `192.168.20.14/24` | `192.168.20.1` | L3 E1/3 | 20 | Single-homed |
 
-- **OSPF** (`process UNDERLAY`, Area 0) on all P2P links and loopbacks
-- **MTU 9216** on all fabric-facing interfaces (required for VXLAN overhead)
-- **PIM Sparse-Mode** on all underlay interfaces and loopbacks
-
-### Overlay Control Plane
-
-- **MP-BGP EVPN** (iBGP AS 65000) — Spines S1 and S2 act as **Route Reflectors**
-- Route-reflector clients: L1 (`10.0.0.1`), L2 (`10.0.0.2`), L3 (`10.0.0.3`)
-- `send-community extended` and `retain route-target all` on both Spines
-
-### BUM Traffic
-
-- **PIM Anycast-RP** at `10.100.100.100` — shared between S1 and S2 via separate Loopback1 interfaces
-- Per-VNI multicast groups:
-
-| VNI    | Multicast Group |
-|--------|-----------------|
-| 100010 | `239.0.0.10`    |
-| 100020 | `239.0.0.20`    |
-
-### Overlay Services
-
-| Resource      | Detail                                              |
-|---------------|-----------------------------------------------------|
-| **VRF**       | `TENANT-A` — L3 VNI 50000 (Symmetric IRB)         |
-| **VLAN 10**   | VNI 100010 — on L1, L2                             |
-| **VLAN 20**   | VNI 100020 — on L2, L3                             |
-| **VLAN 999**  | `L3-TRANSIT` — L3 VNI transit VLAN (all VTEPs)    |
-| **VLAN 1234** | `VPC-Peerlink` — vPC infra VLAN (L1, L2 only)     |
-| **Anycast GW**| MAC `0000.2222.3333` — identical across all Leafs  |
-| **SVI 10**    | `192.168.10.1/24` anycast-gateway (L1, L2)         |
-| **SVI 20**    | `192.168.20.1/24` anycast-gateway (L2, L3)         |
+H1 runs Linux bonding: `bond0` in mode 2 (balance-xor), `eth0` to L1 E1/7 and `eth1` to L2 E1/9. Balance-xor doesn't use LACP, so the switch side is a static port-channel. Host network settings live in each node's `node.cfg` in CML and are applied at boot.
 
 ---
 
-## Host Connectivity
+## Design Notes
 
-| Host | IP Address         | Gateway          | Leaf     | Port / Interface        | VLAN | Notes                       |
-|------|--------------------|------------------|----------|-------------------------|------|-----------------------------|
-| H0   | `192.168.10.10/24` | `192.168.10.1`   | L1       | E1/6                    | 10   | Single-homed                |
-| H1   | `192.168.10.11/24` | `192.168.10.1`   | L1 + L2  | Po10 (E1/7 + E1/9)      | 10   | **Dual-homed via vPC**; bond0 (LACP mode 2) |
-| H2   | `192.168.10.12/24` | `192.168.10.1`   | L2       | E1/6                    | 10   | Single-homed                |
-| H3   | `192.168.20.13/24` | `192.168.20.1`   | L2       | E1/7                    | 20   | Single-homed                |
-| H4   | `192.168.20.14/24` | `192.168.20.1`   | L3       | E1/3                    | 20   | Single-homed                |
+**Symmetric IRB.** Inter-subnet traffic is routed twice: once at the ingress leaf into L3 VNI 50000, and once at the egress leaf out of it. A leaf only needs the VLANs of its own attached hosts plus the L3 VNI, rather than every VLAN in the tenant.
 
-> H1 runs Linux bonding (`bond0`, mode 2 = balance-xor) with `eth0` connected to L1 E1/7 and `eth1` connected to L2 E1/9, forming vPC Po10 on the switch side.
+**Anycast VTEP on the vPC pair.** L1 and L2 share `10.1.1.100` as their NVE source. Remote leaves send traffic for any host behind the pair to that one address, and the underlay ECMPs it to either leaf. That only works if both leaves can handle any packet that arrives, which drives the next two points.
 
----
+**`advertise virtual-rmac` + `advertise-pip`.** Without these, each vPC leaf advertised its own router MAC alongside the shared VTEP IP. Routed traffic encapsulated with one leaf's router MAC could hash to the other leaf and be dropped. With `advertise virtual-rmac`, both leaves advertise a shared virtual router MAC (derived from `10.1.1.100`) for routes behind the anycast VTEP. With `advertise-pip`, type-5 prefix routes go out with each leaf's own IP and router MAC.
 
-## Design Decisions
+**Symmetric vPC config.** Because remote traffic can land on either vPC leaf, every VLAN/VNI attached behind the pair has to exist on both leaves. That's why VLAN 20 / VNI 100020 is on L1 even though no VLAN 20 host is plugged into L1.
 
-**Symmetric IRB** — Inter-subnet routing uses an L3 VNI (VNI 50000, VLAN 999 `L3-TRANSIT`). Routing happens at the ingress VTEP; the remote VTEP only does bridging. This avoids requiring every leaf to carry every tenant's VLAN.
+**Multicast BUM replication.** Each L2 VNI maps to its own multicast group, with the spines as anycast RP, rather than using ingress replication.
 
-**Route redistribution** — Directly connected routes in `TENANT-A` are redistributed into BGP EVPN via `route-map OVERLAY_SUBNETS` (matching tag 50000), preventing the L3-TRANSIT VLAN route from leaking.
-
-**vPC + VXLAN VTEP anycast** — L1 and L2 share a secondary IP `10.1.1.100/32` on Loopback0 as the vPC VIP. This anycast address is used as the NVE source, so remote VTEPs send encapsulated traffic to a single VTEP IP representing both vPC peers. The NVE source on both is `loopback0`, which carries both the PIP and the shared VIP.
-
-**`peer-switch`** — Both L1 and L2 appear as a single logical switch to connected devices, allowing STP BPDUs from the vPC domain to carry a common bridge MAC.
-
-**`peer-gateway`** — Allows each vPC peer to forward packets destined for the other peer's MAC, preventing traffic black-holing when a host sends traffic to the peer's MAC directly.
-
-**Spine Route Reflectors** — Spines S1 and S2 do not participate in VXLAN data-plane forwarding (no NVE interfaces). They solely reflect EVPN routes between leaf VTEPs.
-
-**`system nve infra-vlans 1234`** — Excludes the vPC peer-link VLAN from VXLAN encapsulation, preventing accidental overlay tunneling of vPC control traffic.
-
----
-
-## Files in This Repository
-
-| File | Description |
-|------|-------------|
-| `VXLAN-EVPN Data Center Network.yaml` | CML topology file — import directly into CML to spin up the lab |
-| `VXLAN-EVPN Data Center Network.jpeg` | Hand-drawn concept architecture with IP addressing |
-| `1782940200931_image.png` | CML canvas screenshot showing the updated topology with vPC |
+**`peer-gateway`** lets each vPC leaf route frames sent to its peer's MAC. **`peer-switch`** makes the pair appear as one STP root to attached devices.
 
 ---
 
 ## Getting Started
 
-1. Clone this repository.
-2. In CML, go to **Import Lab** and upload `VXLAN-EVPN Data Center Network.yaml`.
-3. Start all nodes. Allow 3–5 minutes for NX-OS to boot fully.
-4. Verify underlay convergence on any Leaf:
+1. Clone this repo.
+2. In CML, **Import Lab** and upload `VXLAN-EVPN Data Center Network.yaml`.
+3. **Start the switches one at a time** (S1 → S2 → L1 → L2 → L3), waiting for a login prompt before starting the next, then start the hosts. Each 9000v takes several minutes and a lot of RAM.
+4. If a switch stops at `loader >`:
    ```
-   show ip ospf neighbor
-   show ip route ospf
+   loader > boot nxos64-cs.10.4.2.F.bin
    ```
-5. Verify BGP EVPN sessions (from any Leaf, should show S1 and S2 as Established):
+   then once it's up:
    ```
-   show bgp l2vpn evpn summary
+   conf t
+    boot nxos bootflash:nxos64-cs.10.4.2.F.bin
+   end
+   copy running-config startup-config
    ```
-6. Verify the vPC domain on L1 or L2:
-   ```
-   show vpc
-   show vpc peer-keepalive
-   show port-channel summary
-   ```
-7. Verify VXLAN overlay and host reachability:
-   ```
-   show nve peers
-   show nve vni
-   show l2route evpn mac all
-   show l2route evpn mac-ip all
-   ```
-8. Test connectivity: ping between H0 ↔ H1 ↔ H2 (same VNI/subnet), then H0 ↔ H3 or H4 (cross-VNI, Symmetric IRB).
+5. Run the verification steps below in order.
 
-### Full Verification Reference
+---
 
-```
-# Underlay
-show ip ospf neighbor
-show ip route ospf
-show ip pim neighbor
-show ip pim rp
+## Verification
 
-# vPC
-show vpc
-show vpc peer-keepalive
-show port-channel summary
-show vpc consistency-parameters global
+Work bottom-up. Don't move to the next layer until the current one is clean.
 
-# EVPN Control Plane
-show bgp l2vpn evpn summary
-show bgp l2vpn evpn
-show l2route evpn mac all
-show l2route evpn mac-ip all
+| # | Layer | Command | Expected |
+|---|-------|---------|----------|
+| 1 | Links | `show ip interface brief` | Fabric links and loopbacks up/up |
+| 2 | OSPF | `show ip ospf neighbors` | Spines: 3 FULL. Leaves: 2 FULL |
+| 3 | Routes | `show ip route ospf-UNDERLAY` | All Loopback0s; `10.1.1.100` and `10.100.100.100` via 2 paths each |
+| 4 | MTU | `ping 10.0.0.11 source 10.0.0.3 packet-size 8972 df-bit` | Success |
+| 5 | PIM | `show ip pim neighbor` / `show ip pim rp` | Neighbors on fabric links; RP `10.100.100.100` |
+| 6 | vPC | `show vpc brief` | Peer adjacency OK, keepalive alive, vPC 10 up, consistency success |
+| 7 | BGP | `show bgp l2vpn evpn summary` | Sessions established, prefixes received |
+| 8 | NVE | `show nve peers` / `show nve vni` | Peers up; all VNIs up on each leaf, identical VNIs on L1 and L2 |
+| 9 | Routing | `show ip route vrf TENANT-A` | Remote host /32s and subnets via VXLAN, segid 50000 |
+| 10 | Router MAC | `show bgp l2vpn evpn <host-ip>` (on L3) | Routes behind `10.1.1.100` carry router MAC `0200.0a01.0164` |
 
-# VXLAN Forwarding
-show nve peers
-show nve vni
-show vxlan interface
-```
+### Host test matrix
+
+| From → To | What it tests |
+|-----------|---------------|
+| H0 → `192.168.10.1` | Anycast gateway |
+| H1 → H0 | vPC-attached host to orphan host, same leaf |
+| H0 → H2 | L2 VNI 100010 across leaves |
+| H4 → H3 | L2 VNI 100020 between L3 and the vPC pair |
+| H0 → H4 | Symmetric IRB via L3 VNI 50000 |
+| H0 → H3 | Symmetric IRB to a host behind the anycast VTEP |
+| H0 → H4 with `ping -s 1472` | Full-size frames through the fabric |
+
+Test with host-to-host pings. Pings from a switch sourced from an anycast gateway IP (`192.168.x.1`) aren't reliable, because that IP exists on several leaves and the reply can be absorbed by a different leaf.
 
 ---
 
 ## Credentials
 
-| Username | Password |
-|----------|----------|
-| `admin`  | `admin`  |
-| `cisco`  | `cisco`  |
+| Device | Username | Password |
+|--------|----------|----------|
+| Nexus 9000v | `admin` | `admin` |
+| Alpine hosts | `cisco` | `cisco` |
 
----
+Lab defaults only.
 
 ## Platform
 
-- **Simulator:** Cisco Modeling Labs (CML)
-- **Node type:** `nxosv9000`
-- **NX-OS version:** 10.4(2)
-- **BGP AS:** 65000
-- **Host OS:** Alpine Linux (CML built-in)
+| Item | Value |
+|------|-------|
+| Simulator | Cisco Modeling Labs (CML) |
+| Switch node | `nxosv9000`, NX-OS 10.4(2) |
+| Host node | Alpine Linux (CML built-in) |
+| BGP AS | 65000 |
+
+## Files
+
+| File | Description |
+|------|-------------|
+| `VXLAN-EVPN Data Center Network.yaml` | CML lab file: topology, switch configs, host configs |
+| `Topology_Architecture.jpeg` | Concept diagram with addressing |
+| `Topology_CML.png` | CML canvas screenshot |
 
 ---
 
 ## Roadmap
 
-- [ ] L3 external connectivity via Border Leaf (eBGP peering to upstream router)
-- [ ] Additional tenants / VRFs
-
----
+- [ ] Backup underlay SVI on VLAN 1234 over the peer-link (OSPF + PIM), so a leaf that loses both uplinks can still reach the fabric through its vPC peer
+- [ ] Explicit OSPF router-ids on all switches
+- [ ] ARP suppression on the L2 VNIs
+- [ ] Border leaf with eBGP to an external router
+- [ ] Second tenant VRF
 
 ## License
 
-MIT — see [LICENSE](LICENSE) for details.
+MIT, see [LICENSE](LICENSE).
